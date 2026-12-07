@@ -1,3 +1,5 @@
+![maccurves](assets/banner.png)
+
 # maccurves
 
 Make your Linux touchpad feel like a MacBook's.
