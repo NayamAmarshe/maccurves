@@ -1,0 +1,999 @@
+diff --git a/src/evdev-mt-touchpad-buttons.c b/src/evdev-mt-touchpad-buttons.c
+index db3a33e..dd3d310 100644
+--- a/src/evdev-mt-touchpad-buttons.c
++++ b/src/evdev-mt-touchpad-buttons.c
+@@ -568,6 +568,35 @@ tp_process_button(struct tp_dispatch *tp, const struct evdev_event *e, usec_t ti
+ 		return;
+ 	}
+ 
++	/* macOS-style rules: a press of the pad while typing is a palm or a
++	 * wrist, not a click. Drop it and its release. */
++	if (tp->palm.macos) {
++		bool palm_down = false;
++		struct tp_touch *t;
++
++		/* A palm resting on the pad can press it too, however long
++		 * ago the last key was. */
++		tp_for_each_touch(tp, t) {
++			if (t->palm.state == PALM_TOUCH_SIZE &&
++			    (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE ||
++			     t->state == TOUCH_MAYBE_END))
++				palm_down = true;
++		}
++
++		if (e->value &&
++		    (palm_down ||
++		     (!usec_is_zero(tp->palm.macos_last_key_time) &&
++		      usec_cmp(usec_delta(time, tp->palm.macos_last_key_time),
++			       usec_from_millis(500)) < 0))) {
++			tp->palm.macos_ignored_buttons |= mask;
++			return;
++		}
++		if (!e->value && (tp->palm.macos_ignored_buttons & mask)) {
++			tp->palm.macos_ignored_buttons &= ~mask;
++			return;
++		}
++	}
++
+ 	if (e->value) {
+ 		tp->buttons.state |= mask;
+ 		tp->queued |= TOUCHPAD_EVENT_BUTTON_PRESS;
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+index ae42b51..2242926 100644
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -25,6 +25,8 @@
+ 
+ #include <math.h>
+ #include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "evdev-mt-touchpad.h"
+ 
+@@ -40,6 +42,7 @@ enum gesture_cancelled {
+ #define DEFAULT_GESTURE_PINCH_TIMEOUT usec_from_millis(300)
+ #define DRAG_3FG_OR_SWIPE_TIMEOUT usec_from_millis(80)
+ 
++
+ #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
+ #define PINCH_DISAMBIGUATION_MOVE_THRESHOLD 1.5 /* mm */
+ #define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 5 /* mm */
+@@ -322,6 +325,228 @@ tp_gesture_init_pinch(struct tp_dispatch *tp)
+ 	tp->gesture.prev_scale = 1.0;
+ }
+ 
++/* ---- macOS-style two-finger scrolling ------------------------------------
++ *
++ * Numbers measured on a MacBook Air (see docs/RESULTS.md):
++ *  - scroll distance per inch of finger travel rises with finger speed,
++ *  - after the fingers lift, the scroll carries on and loses ~7% of its speed
++ *    every 1/60 s, stopping when a step falls under 1 px,
++ *  - the glide starts at ~1.3x the speed over the last 30 ms, holds that speed for
++ *    ~0.1 s, then decays; it only starts if the
++ *    fingers were still moving when they lifted.
++ * LIBINPUT_TOUCHPAD_SCROLL=stock turns all of this off.
++ */
++#define MS_BASE_PX_PER_INCH 267.12 /* stock: 0.9 * 0.2968 * 1000 */
++#define MS_TICK usec_from_uint64_t(16667)
++#define MS_TICK_S 0.016667
++#define MS_RELEASE_WINDOW_S 0.03
++#define MS_PLATEAU_TICKS 6
++#define MS_DECAY_PER_TICK 0.93
++#define MS_RELEASE_WINDOW usec_from_millis(30)
++#define MS_RELEASE_STALE usec_from_millis(60)
++#define MS_MIN_RELEASE_PX_S 300.0
++#define MS_START_BOOST 1.3
++
++static double
++tp_macos_scroll_gain_px_per_inch(double speed)
++{
++	if (speed <= 3.0)
++		return 135.0;
++	if (speed >= 10.0)
++		return 228.0;
++	return 135.0 + (speed - 3.0) / 7.0 * (228.0 - 135.0);
++}
++
++static void
++tp_macos_scroll_record(struct tp_dispatch *tp,
++		       const struct normalized_coords *delta,
++		       usec_t time)
++{
++	unsigned int n = ARRAY_LENGTH(tp->macos_scroll.hist);
++
++	if (!tp->macos_scroll.enabled)
++		return;
++
++	if (tp->macos_scroll.nhist == n) {
++		memmove(&tp->macos_scroll.hist[0],
++			&tp->macos_scroll.hist[1],
++			(n - 1) * sizeof(tp->macos_scroll.hist[0]));
++		tp->macos_scroll.nhist--;
++	}
++	tp->macos_scroll.hist[tp->macos_scroll.nhist].time = time;
++	tp->macos_scroll.hist[tp->macos_scroll.nhist].delta = *delta;
++	tp->macos_scroll.nhist++;
++}
++
++/* Called once per touchpad frame while two fingers are down: works out the gain
++ * for this frame and remembers the finger motion, so the glide can start from the
++ * real finger speed even when libinput has not started scrolling yet. */
++static void
++tp_macos_scroll_update(struct tp_dispatch *tp, usec_t time)
++{
++	struct device_float_coords raw;
++	struct normalized_coords delta;
++	double dt = 0.008, len, speed, a;
++
++	tp->macos_scroll.factor = 1.0;
++	if (!tp->macos_scroll.enabled)
++		return;
++
++	raw = tp_get_average_touches_delta(tp);
++	delta = tp_filter_scroll(tp, &raw, time);
++
++	if (!usec_is_zero(tp->macos_scroll.prev_time)) {
++		double d = usec_as_uint64_t(usec_delta(time, tp->macos_scroll.prev_time)) / 1e6;
++		if (d > 0.0005 && d < 0.1) {
++			dt = d;
++		} else if (d >= 0.1) {
++			/* a new gesture: forget the last one */
++			tp->macos_scroll.nhist = 0;
++			tp->macos_scroll.speed = 0.0;
++		}
++	}
++	tp->macos_scroll.prev_time = time;
++
++	len = hypot(delta.x, delta.y);
++	speed = len / MS_BASE_PX_PER_INCH / dt;
++	a = dt / (dt + 0.03);
++	tp->macos_scroll.speed += a * (speed - tp->macos_scroll.speed);
++
++	tp->macos_scroll.factor =
++		tp_macos_scroll_gain_px_per_inch(tp->macos_scroll.speed) / MS_BASE_PX_PER_INCH;
++	tp->macos_scroll.factor *= tp->macos_scroll.scale;
++	delta.x *= tp->macos_scroll.factor;
++	delta.y *= tp->macos_scroll.factor;
++	tp_macos_scroll_record(tp, &delta, time);
++}
++
++static void
++tp_macos_scroll_stop_glide(struct tp_dispatch *tp, usec_t time)
++{
++	if (!tp->macos_scroll.momentum)
++		return;
++
++	tp->macos_scroll.momentum = false;
++	libinput_timer_cancel(&tp->macos_scroll.timer);
++	evdev_stop_scroll(tp->device, time, LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++}
++
++static void
++tp_macos_scroll_tick(usec_t now, void *data)
++{
++	struct tp_dispatch *tp = data;
++	struct normalized_coords delta;
++	double dt = MS_TICK_S;
++
++	if (!tp->macos_scroll.momentum)
++		return;
++
++	if (tp->macos_scroll.glide_ticks++ >= MS_PLATEAU_TICKS) {
++		tp->macos_scroll.velocity.x *= MS_DECAY_PER_TICK;
++		tp->macos_scroll.velocity.y *= MS_DECAY_PER_TICK;
++	}
++	delta.x = tp->macos_scroll.velocity.x * dt;
++	delta.y = tp->macos_scroll.velocity.y * dt;
++
++	if (hypot(delta.x, delta.y) < 1.0 * tp->macos_scroll.scale) {
++		tp_macos_scroll_stop_glide(tp, now);
++		return;
++	}
++
++	evdev_post_scroll(tp->device, now, LIBINPUT_POINTER_AXIS_SOURCE_FINGER, &delta);
++	libinput_timer_set(&tp->macos_scroll.timer, usec_add(now, MS_TICK));
++}
++
++/* Returns true if a glide has started; the scroll then ends when it dies out. */
++static bool
++tp_macos_scroll_start_glide(struct tp_dispatch *tp, usec_t time)
++{
++	struct normalized_coords sum = { 0.0, 0.0 };
++	usec_t newest;
++	double vx, vy;
++	unsigned int i;
++
++	if (!tp->macos_scroll.enabled || tp->macos_scroll.nhist == 0)
++		return false;
++
++	newest = tp->macos_scroll.hist[tp->macos_scroll.nhist - 1].time;
++	if (usec_cmp(usec_delta(time, newest), MS_RELEASE_STALE) > 0)
++		return false;
++
++	for (i = 0; i < tp->macos_scroll.nhist; i++) {
++		if (usec_cmp(usec_delta(newest, tp->macos_scroll.hist[i].time),
++			     MS_RELEASE_WINDOW) > 0)
++			continue;
++		sum.x += tp->macos_scroll.hist[i].delta.x;
++		sum.y += tp->macos_scroll.hist[i].delta.y;
++	}
++
++	vx = sum.x / MS_RELEASE_WINDOW_S;
++	vy = sum.y / MS_RELEASE_WINDOW_S;
++	if (hypot(vx, vy) < MS_MIN_RELEASE_PX_S * tp->macos_scroll.scale)
++		return false;
++
++	/* Estimating the speed at lift runs low for fast flicks (the fingers are still
++	 * speeding up), so the boost grows with speed: 1.3x up to 500 px/s, 2.6x at 10000. */
++	{
++		double sp = hypot(vx, vy) / tp->macos_scroll.scale;
++		double boost = MS_START_BOOST;
++
++		if (sp > 500.0)
++			boost += 0.3 * log2(sp / 500.0);
++		if (boost > 2.6)
++			boost = 2.6;
++		tp->macos_scroll.velocity.x = vx * boost;
++		tp->macos_scroll.velocity.y = vy * boost;
++	}
++	tp->macos_scroll.momentum = true;
++	tp->macos_scroll.glide_ticks = 0;
++	libinput_timer_set(&tp->macos_scroll.timer, usec_add(time, MS_TICK));
++	return true;
++}
++
++/* Apps read libinput's finger-scroll pixels differently (Chromium on Wayland turns
++ * each into about 12 page pixels, Firefox about 4). LIBINPUT_TOUCHPAD_SCROLL_SCALE, or
++ * the first line of /etc/libinput/macos-scroll-scale, scales the whole scroll. */
++static double
++tp_macos_scroll_scale(void)
++{
++	const char *env = getenv("LIBINPUT_TOUCHPAD_SCROLL_SCALE");
++	char buf[32] = "";
++	double v = 1.0;
++
++	if (!env) {
++		FILE *f = fopen("/etc/libinput/macos-scroll-scale", "r");
++		if (f) {
++			if (fgets(buf, sizeof(buf), f))
++				env = buf;
++			fclose(f);
++		}
++	}
++	if (env && (v = atof(env)) < 0.01)
++		v = 1.0;
++	return v > 4.0 ? 4.0 : v;
++}
++
++static void
++tp_init_macos_scroll(struct tp_dispatch *tp)
++{
++	const char *env = getenv("LIBINPUT_TOUCHPAD_SCROLL");
++	char timer_name[64];
++
++	tp->macos_scroll.enabled = !(env && streq(env, "stock"));
++	tp->macos_scroll.scale = tp_macos_scroll_scale();
++	snprintf(timer_name,
++		 sizeof(timer_name),
++		 "%s scroll glide",
++		 evdev_device_get_sysname(tp->device));
++	libinput_timer_init(&tp->macos_scroll.timer,
++			    tp_libinput_context(tp),
++			    timer_name,
++			    tp_macos_scroll_tick,
++			    tp);
++}
++
+ static void
+ tp_gesture_set_scroll_buildup(struct tp_dispatch *tp)
+ {
+@@ -852,6 +1077,8 @@ tp_gesture_handle_event_on_state_scroll(struct tp_dispatch *tp,
+ {
+ 	switch (event) {
+ 	case GESTURE_EVENT_RESET:
++		tp->macos_scroll.nhist = 0; /* no glide after a reset */
++		/* fallthrough */
+ 	case GESTURE_EVENT_END:
+ 	case GESTURE_EVENT_CANCEL:
+ 		tp_gesture_stop_twofinger_scroll(tp, time);
+@@ -1732,6 +1959,8 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+ 		return;
+ 
+ 	tp_gesture_apply_scroll_constraints(tp, &raw, &delta, time);
++	delta.x *= tp->macos_scroll.factor;
++	delta.y *= tp->macos_scroll.factor;
+ 	evdev_post_scroll(tp->device,
+ 			  time,
+ 			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
+@@ -2042,6 +2271,10 @@ tp_gesture_thumb_moved(struct tp_dispatch *tp)
+ void
+ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+ {
++	/* a finger touching the pad stops the glide, like on a Mac */
++	if (tp->macos_scroll.momentum && tp->nfingers_down > 0)
++		tp_macos_scroll_stop_glide(tp, time);
++
+ 	if (tp->gesture.finger_count == 0)
+ 		return;
+ 
+@@ -2074,6 +2307,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+ 	    tp_gesture_thumb_moved(tp))
+ 		tp_thumb_reset(tp);
+ 
++	if (tp->gesture.finger_count == 2 && !ignore_motion &&
++	    (tp->gesture.state == GESTURE_STATE_UNKNOWN ||
++	     tp->gesture.state == GESTURE_STATE_SCROLL_START ||
++	     tp->gesture.state == GESTURE_STATE_SCROLL))
++		tp_macos_scroll_update(tp, time);
++
+ 	if (tp->gesture.finger_count <= 4)
+ 		tp_gesture_handle_state(tp, time, ignore_motion);
+ }
+@@ -2084,6 +2323,10 @@ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
+ 	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
+ 		return;
+ 
++	/* macOS-style glide: keep scrolling instead of ending the scroll now */
++	if (tp_macos_scroll_start_glide(tp, time))
++		return;
++
+ 	evdev_stop_scroll(tp->device, time, LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
+ }
+ 
+@@ -2474,6 +2717,7 @@ tp_init_gesture(struct tp_dispatch *tp)
+ 		 sizeof(timer_name),
+ 		 "%s drag_or_swipe",
+ 		 evdev_device_get_sysname(tp->device));
++	tp_init_macos_scroll(tp);
+ 	libinput_timer_init(&tp->gesture.drag_3fg_or_swipe_timer,
+ 			    tp_libinput_context(tp),
+ 			    timer_name,
+@@ -2488,4 +2732,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
+ 	libinput_timer_cancel(&tp->gesture.hold_timer);
+ 	libinput_timer_cancel(&tp->gesture.drag_3fg_timer);
+ 	libinput_timer_cancel(&tp->gesture.drag_3fg_or_swipe_timer);
++	libinput_timer_cancel(&tp->macos_scroll.timer);
+ }
+diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
+index 81b803d..a747498 100644
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -349,6 +349,8 @@ tp_new_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	t->has_ended = false;
+ 	t->was_down = false;
+ 	t->palm.state = PALM_NONE;
++	t->palm.firm = false;
++	t->palm.edge_strip = false;
+ 	t->state = TOUCH_HOVERING;
+ 	t->pinned.is_pinned = false;
+ 	t->speed.last_speed = 0;
+@@ -836,6 +838,9 @@ tp_palm_in_edge(const struct tp_dispatch *tp, const struct tp_touch *t)
+ static bool
+ tp_palm_detect_dwt_triggered(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
++	if (tp->palm.macos)
++		return false;
++
+ 	if (tp->dwt.dwt_enabled && tp->dwt.keyboard_active && t->state == TOUCH_BEGIN) {
+ 		t->palm.state = PALM_TYPING;
+ 		t->palm.first = t->point;
+@@ -969,7 +974,7 @@ tp_palm_detect_touch_size_triggered(struct tp_dispatch *tp,
+ 				    struct tp_touch *t,
+ 				    usec_t time)
+ {
+-	if (!tp->palm.use_size)
++	if (!tp->palm.use_size && !tp->palm.macos)
+ 		return false;
+ 
+ 	/* If a finger size is large enough for palm, we stick with that and
+@@ -977,7 +982,8 @@ tp_palm_detect_touch_size_triggered(struct tp_dispatch *tp,
+ 	if (t->palm.state != PALM_NONE && t->palm.state != PALM_TOUCH_SIZE)
+ 		return false;
+ 
+-	if (t->major > tp->palm.size_threshold || t->minor > tp->palm.size_threshold) {
++	if (tp->palm.macos ? t->major > tp->palm.macos_major_threshold
++			   : (t->major > tp->palm.size_threshold || t->minor > tp->palm.size_threshold)) {
+ 		if (t->palm.state != PALM_TOUCH_SIZE)
+ 			evdev_log_debug(tp->device,
+ 					"palm: touch %d size exceeded\n",
+@@ -1051,6 +1057,51 @@ tp_palm_detect_pressure_triggered(struct tp_dispatch *tp,
+ 	return t->palm.state == PALM_PRESSURE;
+ }
+ 
++static bool
++tp_palm_detect_light_triggered(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
++{
++	if (!tp->palm.macos)
++		return false;
++
++	if (t->palm.state != PALM_NONE && t->palm.state != PALM_LIGHT)
++		return false;
++
++	/* A resting palm or a graze touches the pad lightly. A deliberate
++	 * finger presses past the firm level within a few frames. Until it
++	 * does, the touch is held back; once it has, it counts for good. */
++	{
++		int need = tp->palm.macos_firm_pressure;
++		const struct input_absinfo *ay = tp->device->abs.absinfo_y;
++
++		/* A touch that begins in the strip along the front edge is
++		 * almost always a thumb or palm tip; it must press harder. */
++		if (t->palm.state != PALM_LIGHT && ay &&
++		    t->point.y < ay->minimum + (ay->maximum - ay->minimum) * 7 / 100)
++			t->palm.edge_strip = true;
++		if (t->palm.edge_strip && need < tp->palm.macos_edge_pressure)
++			need = tp->palm.macos_edge_pressure;
++		if (t->pressure >= need)
++			t->palm.firm = true;
++	}
++
++	if (t->palm.firm) {
++		if (t->palm.state == PALM_LIGHT) {
++			t->palm.state = PALM_NONE;
++			evdev_log_debug(tp->device,
++					"palm: touch %d pressed firmly, no longer light\n",
++					t->index);
++		}
++		return false;
++	}
++
++	if (t->palm.state != PALM_LIGHT) {
++		t->palm.first = t->point;
++		t->palm.time = time;
++	}
++	t->palm.state = PALM_LIGHT;
++	return true;
++}
++
+ static bool
+ tp_palm_detect_arbitration_triggered(struct tp_dispatch *tp,
+ 				     struct tp_touch *t,
+@@ -1088,6 +1139,9 @@ tp_palm_detect(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	if (tp_palm_detect_touch_size_triggered(tp, t, time))
+ 		goto out;
+ 
++	if (tp_palm_detect_light_triggered(tp, t, time))
++		goto out;
++
+ 	if (tp_palm_detect_edge(tp, t, time))
+ 		goto out;
+ 
+@@ -1128,6 +1182,9 @@ out:
+ 	case PALM_ARBITRATION:
+ 		palm_state = "arbitration";
+ 		break;
++	case PALM_LIGHT:
++		palm_state = "light touch";
++		break;
+ 	case PALM_NONE:
+ 	default:
+ 		abort();
+@@ -2002,6 +2059,7 @@ tp_interface_destroy(struct evdev_dispatch *dispatch)
+ 	libinput_timer_destroy(&tp->gesture.hold_timer);
+ 	libinput_timer_destroy(&tp->gesture.drag_3fg_timer);
+ 	libinput_timer_destroy(&tp->gesture.drag_3fg_or_swipe_timer);
++	libinput_timer_destroy(&tp->macos_scroll.timer);
+ 	free(tp->touches);
+ 	free(tp);
+ }
+@@ -2307,6 +2365,14 @@ tp_keyboard_event(usec_t time, struct libinput_event *event, void *data)
+ 		return;
+ 	}
+ 
++	/* macOS-style rules keep the pad live while typing. They only remember
++	 * when you last typed, so a press of the pad right then can be ignored. */
++	if (tp->palm.macos) {
++		if (!tp_key_ignore_for_dwt(key) && !tp_key_is_modifier(key))
++			tp->palm.macos_last_key_time = time;
++		return;
++	}
++
+ 	if (!tp->dwt.dwt_enabled)
+ 		return;
+ 
+@@ -3038,6 +3104,16 @@ static enum libinput_config_status
+ tp_accel_config_set_profile(struct libinput_device *libinput_device,
+ 			    enum libinput_config_accel_profile profile);
+ 
++/* The macOS-style curve is the default for the adaptive touchpad profile.
++ * Set LIBINPUT_TOUCHPAD_ACCEL=adaptive to get stock libinput behaviour. */
++static bool
++tp_macos_accel_enabled(void)
++{
++	const char *env = getenv("LIBINPUT_TOUCHPAD_ACCEL");
++
++	return !(env && streq(env, "adaptive"));
++}
++
+ static bool
+ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
+ {
+@@ -3068,6 +3144,8 @@ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
+ 	} else if (evdev_device_has_model_quirk(device, QUIRK_MODEL_LENOVO_X230) ||
+ 		   tp->device->model_flags & EVDEV_MODEL_LENOVO_X220_TOUCHPAD_FW81) {
+ 		filter = create_pointer_accelerator_filter_lenovo_x230(dpi, use_v_avg);
++	} else if (tp_macos_accel_enabled()) {
++		filter = create_macos_accelerator_filter(dpi);
+ 	} else {
+ 		usec_t eds_threshold = usec_from_uint64_t(0);
+ 		usec_t eds_value = usec_from_uint64_t(0);
+@@ -3591,6 +3669,39 @@ tp_init_palmdetect_arbitration(struct tp_dispatch *tp, struct evdev_device *devi
+ 	tp->arbitration.state = ARBITRATION_NOT_ACTIVE;
+ }
+ 
++static bool
++tp_macos_palm_wanted(struct evdev_device *device)
++{
++	const char *env = getenv("LIBINPUT_TOUCHPAD_PALM");
++
++	if (env && streq(env, "stock"))
++		return false;
++	if (!evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD))
++		return false;
++
++	return libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE) &&
++	       libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_TOUCH_MAJOR);
++}
++
++/* macOS-style palm rules. Tuned on Apple touchpads, whose pressure axis reads ~20 or more
++ * for a deliberate fingertip and ~0-2 for a graze or resting palm. Set
++ * LIBINPUT_TOUCHPAD_PALM=stock for stock libinput behaviour. */
++static void
++tp_init_palmdetect_macos(struct tp_dispatch *tp, struct evdev_device *device)
++{
++	const char *v;
++
++	if (!tp_macos_palm_wanted(device))
++		return;
++
++	tp->palm.macos_firm_pressure = (v = getenv("LIBINPUT_PALM_FIRM")) ? atoi(v) : 15;
++	tp->palm.macos_edge_pressure = (v = getenv("LIBINPUT_PALM_EDGE")) ? atoi(v) : 40;
++	tp->palm.macos_major_threshold = (v = getenv("LIBINPUT_PALM_MAJOR")) ? atoi(v) : 740;
++	tp->palm.macos = true;
++	evdev_log_info(device, "palm: macOS-style rules on (firm pressure %d, palm size %d)\n",
++		       tp->palm.macos_firm_pressure, tp->palm.macos_major_threshold);
++}
++
+ static void
+ tp_init_palmdetect(struct tp_dispatch *tp, struct evdev_device *device)
+ {
+@@ -3600,6 +3711,7 @@ tp_init_palmdetect(struct tp_dispatch *tp, struct evdev_device *device)
+ 	tp->palm.upper_edge = INT_MIN;
+ 
+ 	tp_init_palmdetect_arbitration(tp, device);
++	tp_init_palmdetect_macos(tp, device);
+ 
+ 	if (device->tags & EVDEV_TAG_EXTERNAL_TOUCHPAD &&
+ 	    !tp_is_tpkb_combo_below(device) && !tp_is_tablet(device))
+@@ -3832,6 +3944,11 @@ tp_init_pressurepad(struct tp_dispatch *tp, struct evdev_device *device)
+ 	 *
+ 	 * See also #562
+ 	 */
++	/* The macOS-style palm rules read the force axis, so keep it. The
++	 * other pressure users are switched off again in tp_init(). */
++	if (tp_macos_palm_wanted(device))
++		return;
++
+ 	if (libevdev_has_property(device->evdev, INPUT_PROP_PRESSUREPAD) ||
+ 	    libevdev_get_abs_resolution(device->evdev, ABS_MT_PRESSURE) != 0) {
+ 		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE);
+@@ -3886,6 +4003,13 @@ tp_init(struct tp_dispatch *tp, struct evdev_device *device)
+ 	tp_init_gesture(tp);
+ 	tp_init_thumb(tp);
+ 
++	if (tp->palm.macos) {
++		/* the force axis is read only by the macOS-style palm rules */
++		tp->thumb.use_pressure = false;
++		tp->palm.use_pressure = false;
++		tp->pressure.use_pressure = false;
++	}
++
+ 	/* Lenovo X1 Gen6 buffers the events in a weird way, making jump
+ 	 * detection impossible. See
+ 	 * https://gitlab.freedesktop.org/libinput/libinput/-/issues/506
+diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
+index 48375b7..51beef2 100644
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -76,6 +76,7 @@ enum touch_palm_state {
+ 	PALM_PRESSURE,
+ 	PALM_TOUCH_SIZE,
+ 	PALM_ARBITRATION,
++	PALM_LIGHT,
+ };
+ 
+ enum button_event {
+@@ -282,6 +283,8 @@ struct tp_touch {
+ 		enum touch_palm_state state;
+ 		struct device_coords first; /* first coordinates if is_palm == true */
+ 		usec_t time;                /* first timestamp if is_palm == true */
++		bool edge_strip;            /* began in the front-edge strip (macOS-style rules) */
++		bool firm;                  /* pressure has reached the firm level (macOS-style rules) */
+ 	} palm;
+ 
+ 	struct {
+@@ -394,6 +397,25 @@ struct tp_dispatch {
+ 		struct libinput_timer drag_3fg_or_swipe_timer;
+ 	} gesture;
+ 
++	/* macOS-style two-finger scrolling: speed-dependent gain, and a glide
++	 * that carries on after the fingers lift. */
++	struct {
++		bool enabled;
++		double speed;           /* smoothed finger speed, inches/s */
++		usec_t prev_time;
++		struct {
++			usec_t time;
++			struct normalized_coords delta;
++		} hist[8];
++		unsigned int nhist;
++		double factor;          /* gain for the current frame */
++		double scale;           /* user scale (apps differ in how they read px) */
++		bool momentum;
++		unsigned int glide_ticks;
++		struct normalized_coords velocity; /* px/s */
++		struct libinput_timer timer;
++	} macos_scroll;
++
+ 	struct {
+ 		bool is_clickpad; /* true for clickpads */
+ 		bool has_topbuttons;
+@@ -506,6 +528,15 @@ struct tp_dispatch {
+ 
+ 		bool use_mt_tool;
+ 
++		/* macOS-style palm rules: a touch only counts once pressed firmly,
++		 * and a large contact is a palm. The pad stays live while typing. */
++		bool macos;
++		int macos_firm_pressure;
++		int macos_major_threshold;
++		int macos_edge_pressure;
++		usec_t macos_last_key_time;
++		uint32_t macos_ignored_buttons;
++
+ 		bool use_pressure;
+ 		int pressure_threshold;
+ 
+diff --git a/src/filter-custom.c b/src/filter-custom.c
+index fa74d8d..b90e482 100644
+--- a/src/filter-custom.c
++++ b/src/filter-custom.c
+@@ -27,6 +27,7 @@
+ #include <stdlib.h>
+ 
+ #include "filter-private.h"
++#include "filter-macos-curve.h"
+ #include "filter.h"
+ 
+ #define MOTION_TIMEOUT usec_from_millis(1000)
+@@ -443,3 +444,94 @@ create_custom_accelerator_filter(void)
+ 
+ 	return &f->base;
+ }
++
++/* macOS-style touchpad acceleration.
++ *
++ * A custom accelerator whose curve is Apple's trackpad table instead of a
++ * user-provided one. It reports itself as the adaptive profile, so
++ * compositors and settings tools see nothing unusual, and libinput's pointer
++ * speed in [-1, 1] moves along the macOS tracking speed slider (0 is the
++ * macOS default position). */
++
++#define MACOS_NPOINTS LIBINPUT_ACCEL_NPOINTS_MAX
++/* 0.5 in/s steps, 64 points: follows Apple's curve to within 0.2% up to 31 in/s,
++ * then extends the last segment, as Apple does. */
++#define MACOS_STEP_IN_PER_S 0.5
++
++/* The touchpad filter is fed raw device units (x and y at the x axis resolution), not 1000 dpi
++ * units, so the speed axis of the curve has to be scaled by the device's own resolution. */
++struct macos_accelerator {
++	struct custom_accelerator custom;
++	double dpi; /* device units per inch */
++};
++
++/* Stock libinput treats everything that is not pointer motion (touchpad scrolling, edge and
++ * circular scrolling, gesture deltas, "unaccelerated" motion) with one constant factor:
++ * baseline * TP_MAGIC_SLOWDOWN * (1000 / dpi), see touchpad_constant_filter() in filter-touchpad.c.
++ * Keep exactly that, so only pointer motion gets the macOS curve. */
++#define MACOS_CONSTANT_BASELINE 0.9
++#define MACOS_TP_MAGIC_SLOWDOWN 0.2968
++
++static bool
++macos_accelerator_set_speed(struct motion_filter *filter, double speed_adjustment)
++{
++	struct macos_accelerator *m = (struct macos_accelerator *)filter;
++	/* units/ms for one inch/s of finger speed */
++	double step = MACOS_STEP_IN_PER_S * m->dpi / 1000.0;
++	double k = MACOS_CONSTANT_BASELINE * MACOS_TP_MAGIC_SLOWDOWN * (DEFAULT_MOUSE_DPI / m->dpi);
++	struct libinput_config_accel_custom_func motion = {
++		.step = step,
++		.npoints = MACOS_NPOINTS,
++	};
++	struct libinput_config_accel_custom_func constant = {
++		.step = step,
++		.npoints = MACOS_NPOINTS,
++	};
++	struct libinput_config_accel config = {
++		.profile = LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM,
++		/* scroll is left unset on purpose: it falls back to the constant function */
++		.custom = { .fallback = &constant, .motion = &motion },
++	};
++
++	assert(speed_adjustment >= -1.0 && speed_adjustment <= 1.0);
++
++	macos_curve_sample(macos_slider_for_speed(speed_adjustment),
++			   MACOS_STEP_IN_PER_S,
++			   MACOS_NPOINTS,
++			   motion.points);
++	for (size_t i = 0; i < MACOS_NPOINTS; i++)
++		constant.points[i] = i * step * k;
++
++	if (!custom_accelerator_set_accel_config(filter, &config))
++		return false;
++
++	filter->speed_adjustment = speed_adjustment;
++	return true;
++}
++
++static struct motion_filter_interface macos_accelerator_interface = {
++	.type = LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE,
++	.filter = custom_accelerator_filter_motion,
++	.filter_constant = custom_accelerator_filter_fallback,
++	.filter_scroll = custom_accelerator_filter_scroll,
++	.restart = custom_accelerator_restart,
++	.destroy = custom_accelerator_destroy,
++	.set_speed = macos_accelerator_set_speed,
++	.set_accel_config = custom_accelerator_set_accel_config,
++};
++
++struct motion_filter *
++create_macos_accelerator_filter(int dpi)
++{
++	struct macos_accelerator *m = zalloc(sizeof(*m));
++	const double default_points[2] = { 0.0, 1.0 };
++
++	m->dpi = dpi > 0 ? dpi : DEFAULT_MOUSE_DPI;
++	m->custom.funcs.fallback = create_custom_accel_function(1.0,
++								default_points,
++								ARRAY_LENGTH(default_points));
++	m->custom.base.interface = &macos_accelerator_interface;
++	macos_accelerator_set_speed(&m->custom.base, 0.0);
++
++	return &m->custom.base;
++}
+diff --git a/src/filter-macos-curve.h b/src/filter-macos-curve.h
+new file mode 100644
+index 0000000..8f155a7
+--- /dev/null
++++ b/src/filter-macos-curve.h
+@@ -0,0 +1,176 @@
++/*
++ * macOS-style touchpad acceleration: curve maths.
++ *
++ * A port of Apple's IOHIDTableAcceleration::CreateWithTable (IOHIDFamily,
++ * open source) applied to the pointer acceleration table of Apple's
++ * multitouch trackpad driver. No libinput dependencies, so it can be tested
++ * on its own.
++ *
++ * Units: x is finger speed in inch/s. libinput normalises touchpad motion to
++ * 1000 units per inch, so its "units/ms" is numerically the same thing.
++ * The output is pointer speed in logical pixels per ms.
++ */
++
++#ifndef FILTER_MACOS_CURVE_H
++#define FILTER_MACOS_CURVE_H
++
++#include <stddef.h>
++#include <string.h>
++
++#include "filter-macos-table.h"
++
++/* HIDPointerReportRate of Apple's trackpad driver (reports per second). */
++#define MACOS_REPORT_RATE 120.0
++/* kCursorScale in IOHIDAccelerationAlgorithm.hpp */
++#define MACOS_CURSOR_SCALE (96.0 / 67.0)
++/* Tracking speed slider position that macOS ships as the default. */
++#define MACOS_SLIDER_DEFAULT 0.6875
++/* Right end of the macOS tracking speed slider. */
++#define MACOS_SLIDER_MAX 3.0
++/* The driver advertises 400 counts per inch, but the real trackpad reports about
++ * 0.555 times that. Fitted against a real MacBook Air (mac/mac-measure.c):
++ * pointer travel matched within about 5% from 1 to 16 in/s. */
++#define MACOS_FINGER_SPEED_RATIO 0.555
++
++struct macos_point {
++	double x, y;
++};
++
++#define MACOS_MAX_POINTS 40
++
++/* std::set<ACCEL_POINT>::insert keeps the existing entry on equal x */
++static inline void
++macos_insert(struct macos_point *f, size_t *n, struct macos_point p)
++{
++	size_t i = 0;
++
++	while (i < *n && f[i].x < p.x)
++		i++;
++	if (i < *n && f[i].x == p.x)
++		return;
++	memmove(&f[i + 1], &f[i], (*n - i) * sizeof(*f));
++	f[i] = p;
++	(*n)++;
++}
++
++static inline void
++macos_interpolate(const struct macos_curve *lo,
++		  const struct macos_curve *hi,
++		  double ratio,
++		  struct macos_point *f,
++		  size_t *n)
++{
++	size_t hi_i = 0;
++	struct macos_point ph0 = { 0, 0 };
++	struct macos_point ph1 = { hi->points[0][0], hi->points[0][1] };
++
++	for (size_t k = 0; k < lo->npoints; k++) {
++		struct macos_point p = { lo->points[k][0], lo->points[k][1] };
++
++		while (p.x > ph1.x) {
++			if (hi_i < hi->npoints - 1) {
++				ph0 = ph1;
++				hi_i++;
++				ph1.x = hi->points[hi_i][0];
++				ph1.y = hi->points[hi_i][1];
++			} else {
++				break;
++			}
++		}
++
++		double m = (ph1.y - ph0.y) / (ph1.x - ph0.x);
++		double b = ph1.y - m * ph1.x;
++		double y = p.x * m + b;
++		double lowest = p.y < y ? p.y : y;
++		double dist = p.y > y ? p.y - y : y - p.y;
++
++		struct macos_point r = { p.x, lowest + dist * ratio };
++		macos_insert(f, n, r);
++	}
++}
++
++/* Builds the curve for a tracking speed slider position. Returns the number
++ * of points written to f (sorted by x). */
++static inline size_t
++macos_curve_build(double slider, struct macos_point *f)
++{
++	const size_t ncurves = sizeof(macos_curves) / sizeof(macos_curves[0]);
++	const struct macos_curve *lo = &macos_curves[0];
++	const struct macos_curve *hi = lo;
++	size_t n = 0;
++
++	for (size_t i = 0; i < ncurves; i++) {
++		lo = hi;
++		hi = &macos_curves[i];
++		if (slider <= hi->slider) {
++			if (slider == hi->slider)
++				lo = hi;
++			break;
++		}
++	}
++
++	if (hi == lo || slider > hi->slider) {
++		double scale = (slider + 1) / (hi->slider + 1);
++
++		for (size_t k = 0; k < hi->npoints; k++) {
++			struct macos_point p = { hi->points[k][0],
++						 hi->points[k][1] * scale };
++			macos_insert(f, &n, p);
++		}
++	} else {
++		double ratio = (slider - lo->slider) / (hi->slider - lo->slider);
++
++		macos_interpolate(lo, hi, ratio, f, &n);
++		macos_interpolate(hi, lo, ratio, f, &n);
++	}
++
++	return n;
++}
++
++/* Table y at finger speed x, as Apple's segment lookup does it: the first
++ * segment whose end is not below x, or the last one extended. */
++static inline double
++macos_curve_eval(const struct macos_point *f, size_t n, double x)
++{
++	struct macos_point p0 = { 0, 0 };
++	struct macos_point last0 = { 0, 0 };
++	struct macos_point last1 = f[0];
++
++	for (size_t i = 0; i < n; i++) {
++		struct macos_point p1 = f[i];
++
++		last0 = p0;
++		last1 = p1;
++		if (!(x > p1.x))
++			break;
++		p0 = p1;
++	}
++	return last0.y + (x - last0.x) * (last1.y - last0.y) / (last1.x - last0.x);
++}
++
++/* Maps libinput's pointer speed [-1, 1] onto the macOS slider: 0 is the
++ * macOS default position, -1 the slowest, +1 the fastest. */
++static inline double
++macos_slider_for_speed(double speed)
++{
++	if (speed <= 0)
++		return MACOS_SLIDER_DEFAULT * (1.0 + speed);
++	return MACOS_SLIDER_DEFAULT + speed * (MACOS_SLIDER_MAX - MACOS_SLIDER_DEFAULT);
++}
++
++/* Fills out[i] with pointer speed (px/ms) at finger speed i * step (in/s). */
++static inline void
++macos_curve_sample(double slider, double step, size_t count, double *out)
++{
++	struct macos_point f[MACOS_MAX_POINTS];
++	size_t n = macos_curve_build(slider, f);
++
++	for (size_t i = 0; i < count; i++) {
++		double x = i * step * MACOS_FINGER_SPEED_RATIO;
++
++		out[i] = macos_curve_eval(f, n, x) * MACOS_CURSOR_SCALE *
++			 MACOS_REPORT_RATE / 1000.0;
++	}
++}
++
++#endif /* FILTER_MACOS_CURVE_H */
+diff --git a/src/filter-macos-table.h b/src/filter-macos-table.h
+new file mode 100644
+index 0000000..8f210de
+--- /dev/null
++++ b/src/filter-macos-table.h
+@@ -0,0 +1,33 @@
++/* Generated from the macOS HIDPointerAccelerationTable of the Apple multitouch trackpad driver
++ * (IOHIDFamily, signature "USB*"). x = finger speed in inch/s, y = pointer speed in the driver's
++ * units. One curve per tracking-speed slider position (0.0 .. 1.0). */
++
++struct macos_curve {
++	double slider;
++	size_t npoints;
++	double points[16][2];
++};
++
++static const struct macos_curve macos_curves[] = {
++	{ 0.0, 2, {
++		{ 4.0, 4.0 }, { 16.0, 16.0 }
++	} },
++	{ 0.125, 13, {
++		{ 0.5, 0.5 }, { 1.25, 1.5 }, { 2.0, 2.875 }, { 3.0, 4.875 }, { 4.0, 7.25 }, { 5.0, 10.0 }, { 6.0, 13.25 }, { 8.0, 22.0 }, { 10.75, 35.0 }, { 13.0, 47.0 }, { 14.75, 56.75 }, { 16.25, 65.0 }, { 17.75, 72.75 }
++	} },
++	{ 0.3125, 15, {
++		{ 0.5, 0.5 }, { 1.0, 1.25 }, { 1.5, 2.25 }, { 2.0, 3.5 }, { 2.5, 4.875 }, { 3.0, 6.375 }, { 4.0, 10.0 }, { 5.0, 14.25 }, { 6.0, 19.25 }, { 8.0, 30.75 }, { 10.75, 46.75 }, { 13.0, 60.5 }, { 14.75, 71.0 }, { 16.25, 79.75 }, { 17.75, 88.5 }
++	} },
++	{ 0.5, 15, {
++		{ 0.5, 0.5 }, { 1.0, 1.375 }, { 1.5, 2.625 }, { 2.0, 4.25 }, { 2.5, 6.0 }, { 3.0, 8.0 }, { 4.0, 13.0 }, { 5.0, 18.75 }, { 6.0, 25.0 }, { 8.0, 40.0 }, { 10.75, 59.75 }, { 13.0, 75.5 }, { 14.75, 87.25 }, { 16.25, 96.25 }, { 17.75, 105.0 }
++	} },
++	{ 0.6875, 15, {
++		{ 0.5, 0.5 }, { 1.0, 1.625 }, { 1.5, 3.0 }, { 2.0, 5.0 }, { 2.5, 7.25 }, { 3.0, 9.75 }, { 4.0, 16.25 }, { 5.0, 23.5 }, { 6.0, 31.75 }, { 8.0, 50.0 }, { 10.75, 74.0 }, { 13.0, 92.5 }, { 14.75, 105.0 }, { 16.25, 114.75 }, { 17.75, 122.75 }
++	} },
++	{ 0.875, 15, {
++		{ 0.5, 0.625 }, { 1.0, 1.75 }, { 1.5, 3.375 }, { 2.0, 5.875 }, { 2.5, 8.625 }, { 3.0, 11.75 }, { 4.0, 19.75 }, { 5.0, 29.25 }, { 6.0, 39.75 }, { 8.0, 61.75 }, { 10.75, 89.0 }, { 13.0, 109.75 }, { 14.75, 123.25 }, { 16.25, 133.25 }, { 17.75, 140.25 }
++	} },
++	{ 1.0, 15, {
++		{ 0.5, 0.75 }, { 1.0, 2.0 }, { 1.5, 3.875 }, { 2.0, 6.75 }, { 2.5, 10.25 }, { 3.0, 14.375 }, { 4.0, 24.75 }, { 5.0, 36.75 }, { 6.0, 50.75 }, { 8.0, 77.25 }, { 10.75, 110.5 }, { 13.0, 131.0 }, { 14.75, 143.25 }, { 16.25, 151.0 }, { 17.75, 156.25 }
++	} },
++};
+diff --git a/src/filter.h b/src/filter.h
+index 9609b16..24dfdb5 100644
+--- a/src/filter.h
++++ b/src/filter.h
+@@ -173,6 +173,9 @@ create_pointer_accelerator_filter_tablet(int xres, int yres);
+ struct motion_filter *
+ create_custom_accelerator_filter(void);
+ 
++struct motion_filter *
++create_macos_accelerator_filter(int dpi);
++
+ /*
+  * Pointer acceleration profiles.
+  */

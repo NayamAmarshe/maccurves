@@ -1,0 +1,8 @@
+# keyd (and similar remappers) grab the real keyboard and re-send every key through a
+# virtual keyboard. libinput only pairs "disable touchpad while typing" with keyboards it
+# knows are built in, so with keyd it never sees you type and palms are not ignored.
+# Install to /etc/libinput/local-overrides.quirks, then log out and in.
+[keyd virtual keyboard]
+MatchUdevType=keyboard
+MatchName=keyd virtual keyboard
+AttrKeyboardIntegration=internal
