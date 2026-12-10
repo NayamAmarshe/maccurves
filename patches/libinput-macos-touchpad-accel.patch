@@ -39,27 +39,20 @@ index db3a33e..dd3d310 100644
  		tp->buttons.state |= mask;
  		tp->queued |= TOUCHPAD_EVENT_BUTTON_PRESS;
 diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
-index ae42b51..2242926 100644
+index ae42b51..5e388c6 100644
 --- a/src/evdev-mt-touchpad-gestures.c
 +++ b/src/evdev-mt-touchpad-gestures.c
-@@ -25,6 +25,8 @@
+@@ -25,6 +25,9 @@
  
  #include <math.h>
  #include <stdbool.h>
++#include <ctype.h>
 +#include <stdio.h>
 +#include <stdlib.h>
  
  #include "evdev-mt-touchpad.h"
  
-@@ -40,6 +42,7 @@ enum gesture_cancelled {
- #define DEFAULT_GESTURE_PINCH_TIMEOUT usec_from_millis(300)
- #define DRAG_3FG_OR_SWIPE_TIMEOUT usec_from_millis(80)
- 
-+
- #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
- #define PINCH_DISAMBIGUATION_MOVE_THRESHOLD 1.5 /* mm */
- #define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 5 /* mm */
-@@ -322,6 +325,228 @@ tp_gesture_init_pinch(struct tp_dispatch *tp)
+@@ -322,6 +325,286 @@ tp_gesture_init_pinch(struct tp_dispatch *tp)
  	tp->gesture.prev_scale = 1.0;
  }
  
@@ -75,11 +68,12 @@ index ae42b51..2242926 100644
 + * LIBINPUT_TOUCHPAD_SCROLL=stock turns all of this off.
 + */
 +#define MS_BASE_PX_PER_INCH 267.12 /* stock: 0.9 * 0.2968 * 1000 */
-+#define MS_TICK usec_from_uint64_t(16667)
-+#define MS_TICK_S 0.016667
++#define MS_GLIDE_HZ 240 /* glide events per second, above any display refresh rate; the compositor batches them per frame */
++#define MS_PLATEAU_S 0.1 /* the glide holds its speed this long */
++#define MS_DECAY_PERIOD_S (1.0 / 60.0) /* the glide loses MS_DECAY_PER_PERIOD of its speed ... */
++#define MS_DECAY_PER_PERIOD 0.93       /* ... every MS_DECAY_PERIOD_S (measured at 60 Hz) */
++#define MS_MIN_GLIDE_PX_S 60.0 /* the glide ends below this speed (1 px per 1/60 s) */
 +#define MS_RELEASE_WINDOW_S 0.03
-+#define MS_PLATEAU_TICKS 6
-+#define MS_DECAY_PER_TICK 0.93
 +#define MS_RELEASE_WINDOW usec_from_millis(30)
 +#define MS_RELEASE_STALE usec_from_millis(60)
 +#define MS_MIN_RELEASE_PX_S 300.0
@@ -169,30 +163,56 @@ index ae42b51..2242926 100644
 +	evdev_stop_scroll(tp->device, time, LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
 +}
 +
++/* For tp_clear_state(): the touchpad is being disabled or reset, so no glide may outlive it. */
++void
++tp_gesture_stop_glide(struct tp_dispatch *tp, usec_t time)
++{
++	tp_macos_scroll_stop_glide(tp, time);
++}
++
++/* The glide is driven by elapsed time, not by a tick count, so its speed and distance do not
++ * depend on how often the timer fires. It ticks at MS_GLIDE_HZ so that scrolling looks smooth
++ * on high refresh rate displays. */
 +static void
 +tp_macos_scroll_tick(usec_t now, void *data)
 +{
 +	struct tp_dispatch *tp = data;
 +	struct normalized_coords delta;
-+	double dt = MS_TICK_S;
++	double dt, before, decaying;
 +
 +	if (!tp->macos_scroll.momentum)
 +		return;
 +
-+	if (tp->macos_scroll.glide_ticks++ >= MS_PLATEAU_TICKS) {
-+		tp->macos_scroll.velocity.x *= MS_DECAY_PER_TICK;
-+		tp->macos_scroll.velocity.y *= MS_DECAY_PER_TICK;
-+	}
-+	delta.x = tp->macos_scroll.velocity.x * dt;
-+	delta.y = tp->macos_scroll.velocity.y * dt;
-+
-+	if (hypot(delta.x, delta.y) < 1.0 * tp->macos_scroll.scale) {
++	if (tp->device->is_suspended) {
 +		tp_macos_scroll_stop_glide(tp, now);
 +		return;
 +	}
 +
++	dt = usec_as_uint64_t(usec_delta(now, tp->macos_scroll.last_tick)) / 1e6;
++	tp->macos_scroll.last_tick = now;
++	if (dt > 0.05)
++		dt = 0.05; /* the process was stalled: do not jump */
++
++	before = tp->macos_scroll.glide_age;
++	tp->macos_scroll.glide_age += dt;
++	decaying = tp->macos_scroll.glide_age - (before > MS_PLATEAU_S ? before : MS_PLATEAU_S);
++	if (decaying > 0.0) {
++		double f = pow(MS_DECAY_PER_PERIOD, decaying / MS_DECAY_PERIOD_S);
++
++		tp->macos_scroll.velocity.x *= f;
++		tp->macos_scroll.velocity.y *= f;
++	}
++
++	if (hypot(tp->macos_scroll.velocity.x, tp->macos_scroll.velocity.y) <
++	    MS_MIN_GLIDE_PX_S * tp->macos_scroll.scale) {
++		tp_macos_scroll_stop_glide(tp, now);
++		return;
++	}
++
++	delta.x = tp->macos_scroll.velocity.x * dt;
++	delta.y = tp->macos_scroll.velocity.y * dt;
 +	evdev_post_scroll(tp->device, now, LIBINPUT_POINTER_AXIS_SOURCE_FINGER, &delta);
-+	libinput_timer_set(&tp->macos_scroll.timer, usec_add(now, MS_TICK));
++	libinput_timer_set(&tp->macos_scroll.timer, usec_add(now, tp->macos_scroll.tick));
 +}
 +
 +/* Returns true if a glide has started; the scroll then ends when it dies out. */
@@ -234,12 +254,25 @@ index ae42b51..2242926 100644
 +			boost += 0.3 * log2(sp / 500.0);
 +		if (boost > 2.6)
 +			boost = 2.6;
-+		tp->macos_scroll.velocity.x = vx * boost;
-+		tp->macos_scroll.velocity.y = vy * boost;
++		vx *= boost;
++		vy *= boost;
 +	}
++
++	/* The finger speed above is measured before libinput's axis lock. Glide only along the
++	 * axes that were actually scrolling, or a nearly vertical flick drifts sideways. */
++	if (!(tp->device->scroll.direction & bit(LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)))
++		vx = 0.0;
++	if (!(tp->device->scroll.direction & bit(LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)))
++		vy = 0.0;
++	if (hypot(vx, vy) < MS_MIN_GLIDE_PX_S * tp->macos_scroll.scale)
++		return false;
++
++	tp->macos_scroll.velocity.x = vx;
++	tp->macos_scroll.velocity.y = vy;
 +	tp->macos_scroll.momentum = true;
-+	tp->macos_scroll.glide_ticks = 0;
-+	libinput_timer_set(&tp->macos_scroll.timer, usec_add(time, MS_TICK));
++	tp->macos_scroll.glide_age = 0.0;
++	tp->macos_scroll.last_tick = time;
++	libinput_timer_set(&tp->macos_scroll.timer, usec_add(time, tp->macos_scroll.tick));
 +	return true;
 +}
 +
@@ -256,14 +289,31 @@ index ae42b51..2242926 100644
 +	if (!env) {
 +		FILE *f = fopen("/etc/libinput/macos-scroll-scale", "r");
 +		if (f) {
-+			if (fgets(buf, sizeof(buf), f))
++			if (fgets(buf, sizeof(buf), f)) {
++				size_t n = strlen(buf);
++
++				while (n > 0 && isspace((unsigned char)buf[n - 1]))
++					buf[--n] = '\0';
 +				env = buf;
++			}
 +			fclose(f);
 +		}
 +	}
-+	if (env && (v = atof(env)) < 0.01)
++	/* safe_atod ignores the locale: atof would read "0.082" as 0 under de_DE */
++	if (!env || !safe_atod(env, &v) || v < 0.01)
 +		v = 1.0;
 +	return v > 4.0 ? 4.0 : v;
++}
++
++static usec_t
++tp_macos_scroll_tick_interval(void)
++{
++	const char *env = getenv("LIBINPUT_TOUCHPAD_SCROLL_HZ");
++	int hz = MS_GLIDE_HZ;
++
++	if (env && (!safe_atoi(env, &hz) || hz < 30 || hz > 1000))
++		hz = MS_GLIDE_HZ;
++	return usec_from_uint64_t(1000000 / hz);
 +}
 +
 +static void
@@ -274,6 +324,7 @@ index ae42b51..2242926 100644
 +
 +	tp->macos_scroll.enabled = !(env && streq(env, "stock"));
 +	tp->macos_scroll.scale = tp_macos_scroll_scale();
++	tp->macos_scroll.tick = tp_macos_scroll_tick_interval();
 +	snprintf(timer_name,
 +		 sizeof(timer_name),
 +		 "%s scroll glide",
@@ -288,16 +339,19 @@ index ae42b51..2242926 100644
  static void
  tp_gesture_set_scroll_buildup(struct tp_dispatch *tp)
  {
-@@ -852,6 +1077,8 @@ tp_gesture_handle_event_on_state_scroll(struct tp_dispatch *tp,
+@@ -852,8 +1135,10 @@ tp_gesture_handle_event_on_state_scroll(struct tp_dispatch *tp,
  {
  	switch (event) {
  	case GESTURE_EVENT_RESET:
-+		tp->macos_scroll.nhist = 0; /* no glide after a reset */
-+		/* fallthrough */
- 	case GESTURE_EVENT_END:
+-	case GESTURE_EVENT_END:
  	case GESTURE_EVENT_CANCEL:
++		tp->macos_scroll.nhist = 0; /* only a lift of the fingers starts a glide */
++		/* fallthrough */
++	case GESTURE_EVENT_END:
  		tp_gesture_stop_twofinger_scroll(tp, time);
-@@ -1732,6 +1959,8 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+ 		libinput_timer_cancel(&tp->gesture.hold_timer);
+ 		tp->gesture.state = GESTURE_STATE_NONE;
+@@ -1732,6 +2017,8 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
  		return;
  
  	tp_gesture_apply_scroll_constraints(tp, &raw, &delta, time);
@@ -306,7 +360,7 @@ index ae42b51..2242926 100644
  	evdev_post_scroll(tp->device,
  			  time,
  			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
-@@ -2042,6 +2271,10 @@ tp_gesture_thumb_moved(struct tp_dispatch *tp)
+@@ -2042,6 +2329,10 @@ tp_gesture_thumb_moved(struct tp_dispatch *tp)
  void
  tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
  {
@@ -317,7 +371,7 @@ index ae42b51..2242926 100644
  	if (tp->gesture.finger_count == 0)
  		return;
  
-@@ -2074,6 +2307,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+@@ -2074,6 +2365,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
  	    tp_gesture_thumb_moved(tp))
  		tp_thumb_reset(tp);
  
@@ -330,7 +384,7 @@ index ae42b51..2242926 100644
  	if (tp->gesture.finger_count <= 4)
  		tp_gesture_handle_state(tp, time, ignore_motion);
  }
-@@ -2084,6 +2323,10 @@ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
+@@ -2084,6 +2381,10 @@ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
  
@@ -341,7 +395,7 @@ index ae42b51..2242926 100644
  	evdev_stop_scroll(tp->device, time, LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
  }
  
-@@ -2474,6 +2717,7 @@ tp_init_gesture(struct tp_dispatch *tp)
+@@ -2474,6 +2775,7 @@ tp_init_gesture(struct tp_dispatch *tp)
  		 sizeof(timer_name),
  		 "%s drag_or_swipe",
  		 evdev_device_get_sysname(tp->device));
@@ -349,14 +403,14 @@ index ae42b51..2242926 100644
  	libinput_timer_init(&tp->gesture.drag_3fg_or_swipe_timer,
  			    tp_libinput_context(tp),
  			    timer_name,
-@@ -2488,4 +2732,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
+@@ -2488,4 +2790,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
  	libinput_timer_cancel(&tp->gesture.hold_timer);
  	libinput_timer_cancel(&tp->gesture.drag_3fg_timer);
  	libinput_timer_cancel(&tp->gesture.drag_3fg_or_swipe_timer);
 +	libinput_timer_cancel(&tp->macos_scroll.timer);
  }
 diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
-index 81b803d..a747498 100644
+index 81b803d..b19dd47 100644
 --- a/src/evdev-mt-touchpad.c
 +++ b/src/evdev-mt-touchpad.c
 @@ -349,6 +349,8 @@ tp_new_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
@@ -477,7 +531,17 @@ index 81b803d..a747498 100644
  	free(tp->touches);
  	free(tp);
  }
-@@ -2307,6 +2365,14 @@ tp_keyboard_event(usec_t time, struct libinput_event *event, void *data)
+@@ -2042,6 +2100,9 @@ tp_clear_state(struct tp_dispatch *tp)
+ 	tp_thumb_reset(tp);
+ 
+ 	tp_handle_state(tp, now);
++
++	/* Lifting the touches above may have started a scroll glide. */
++	tp_gesture_stop_glide(tp, now);
+ }
+ 
+ static void
+@@ -2307,6 +2368,14 @@ tp_keyboard_event(usec_t time, struct libinput_event *event, void *data)
  		return;
  	}
  
@@ -492,7 +556,7 @@ index 81b803d..a747498 100644
  	if (!tp->dwt.dwt_enabled)
  		return;
  
-@@ -3038,6 +3104,16 @@ static enum libinput_config_status
+@@ -3038,6 +3107,16 @@ static enum libinput_config_status
  tp_accel_config_set_profile(struct libinput_device *libinput_device,
  			    enum libinput_config_accel_profile profile);
  
@@ -509,7 +573,7 @@ index 81b803d..a747498 100644
  static bool
  tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
  {
-@@ -3068,6 +3144,8 @@ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
+@@ -3068,6 +3147,8 @@ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
  	} else if (evdev_device_has_model_quirk(device, QUIRK_MODEL_LENOVO_X230) ||
  		   tp->device->model_flags & EVDEV_MODEL_LENOVO_X220_TOUCHPAD_FW81) {
  		filter = create_pointer_accelerator_filter_lenovo_x230(dpi, use_v_avg);
@@ -518,7 +582,7 @@ index 81b803d..a747498 100644
  	} else {
  		usec_t eds_threshold = usec_from_uint64_t(0);
  		usec_t eds_value = usec_from_uint64_t(0);
-@@ -3591,6 +3669,39 @@ tp_init_palmdetect_arbitration(struct tp_dispatch *tp, struct evdev_device *devi
+@@ -3591,6 +3672,47 @@ tp_init_palmdetect_arbitration(struct tp_dispatch *tp, struct evdev_device *devi
  	tp->arbitration.state = ARBITRATION_NOT_ACTIVE;
  }
  
@@ -539,17 +603,25 @@ index 81b803d..a747498 100644
 +/* macOS-style palm rules. Tuned on Apple touchpads, whose pressure axis reads ~20 or more
 + * for a deliberate fingertip and ~0-2 for a graze or resting palm. Set
 + * LIBINPUT_TOUCHPAD_PALM=stock for stock libinput behaviour. */
++/* A bad or negative value keeps the default, instead of becoming 0 and turning the rule off. */
++static int
++tp_macos_palm_env(const char *name, int def)
++{
++	const char *v = getenv(name);
++	int n;
++
++	return (v && safe_atoi(v, &n) && n >= 0) ? n : def;
++}
++
 +static void
 +tp_init_palmdetect_macos(struct tp_dispatch *tp, struct evdev_device *device)
 +{
-+	const char *v;
-+
 +	if (!tp_macos_palm_wanted(device))
 +		return;
 +
-+	tp->palm.macos_firm_pressure = (v = getenv("LIBINPUT_PALM_FIRM")) ? atoi(v) : 15;
-+	tp->palm.macos_edge_pressure = (v = getenv("LIBINPUT_PALM_EDGE")) ? atoi(v) : 40;
-+	tp->palm.macos_major_threshold = (v = getenv("LIBINPUT_PALM_MAJOR")) ? atoi(v) : 740;
++	tp->palm.macos_firm_pressure = tp_macos_palm_env("LIBINPUT_PALM_FIRM", 15);
++	tp->palm.macos_edge_pressure = tp_macos_palm_env("LIBINPUT_PALM_EDGE", 40);
++	tp->palm.macos_major_threshold = tp_macos_palm_env("LIBINPUT_PALM_MAJOR", 740);
 +	tp->palm.macos = true;
 +	evdev_log_info(device, "palm: macOS-style rules on (firm pressure %d, palm size %d)\n",
 +		       tp->palm.macos_firm_pressure, tp->palm.macos_major_threshold);
@@ -558,7 +630,7 @@ index 81b803d..a747498 100644
  static void
  tp_init_palmdetect(struct tp_dispatch *tp, struct evdev_device *device)
  {
-@@ -3600,6 +3711,7 @@ tp_init_palmdetect(struct tp_dispatch *tp, struct evdev_device *device)
+@@ -3600,6 +3722,7 @@ tp_init_palmdetect(struct tp_dispatch *tp, struct evdev_device *device)
  	tp->palm.upper_edge = INT_MIN;
  
  	tp_init_palmdetect_arbitration(tp, device);
@@ -566,7 +638,7 @@ index 81b803d..a747498 100644
  
  	if (device->tags & EVDEV_TAG_EXTERNAL_TOUCHPAD &&
  	    !tp_is_tpkb_combo_below(device) && !tp_is_tablet(device))
-@@ -3832,6 +3944,11 @@ tp_init_pressurepad(struct tp_dispatch *tp, struct evdev_device *device)
+@@ -3832,6 +3955,11 @@ tp_init_pressurepad(struct tp_dispatch *tp, struct evdev_device *device)
  	 *
  	 * See also #562
  	 */
@@ -578,7 +650,7 @@ index 81b803d..a747498 100644
  	if (libevdev_has_property(device->evdev, INPUT_PROP_PRESSUREPAD) ||
  	    libevdev_get_abs_resolution(device->evdev, ABS_MT_PRESSURE) != 0) {
  		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE);
-@@ -3886,6 +4003,13 @@ tp_init(struct tp_dispatch *tp, struct evdev_device *device)
+@@ -3886,6 +4014,13 @@ tp_init(struct tp_dispatch *tp, struct evdev_device *device)
  	tp_init_gesture(tp);
  	tp_init_thumb(tp);
  
@@ -593,7 +665,7 @@ index 81b803d..a747498 100644
  	 * detection impossible. See
  	 * https://gitlab.freedesktop.org/libinput/libinput/-/issues/506
 diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
-index 48375b7..51beef2 100644
+index 48375b7..c2b6ae0 100644
 --- a/src/evdev-mt-touchpad.h
 +++ b/src/evdev-mt-touchpad.h
 @@ -76,6 +76,7 @@ enum touch_palm_state {
@@ -613,7 +685,7 @@ index 48375b7..51beef2 100644
  	} palm;
  
  	struct {
-@@ -394,6 +397,25 @@ struct tp_dispatch {
+@@ -394,6 +397,27 @@ struct tp_dispatch {
  		struct libinput_timer drag_3fg_or_swipe_timer;
  	} gesture;
  
@@ -631,7 +703,9 @@ index 48375b7..51beef2 100644
 +		double factor;          /* gain for the current frame */
 +		double scale;           /* user scale (apps differ in how they read px) */
 +		bool momentum;
-+		unsigned int glide_ticks;
++		double glide_age;       /* seconds since the glide started */
++		usec_t tick;            /* time between glide events */
++		usec_t last_tick;
 +		struct normalized_coords velocity; /* px/s */
 +		struct libinput_timer timer;
 +	} macos_scroll;
@@ -639,7 +713,7 @@ index 48375b7..51beef2 100644
  	struct {
  		bool is_clickpad; /* true for clickpads */
  		bool has_topbuttons;
-@@ -506,6 +528,15 @@ struct tp_dispatch {
+@@ -506,6 +530,15 @@ struct tp_dispatch {
  
  		bool use_mt_tool;
  
@@ -654,6 +728,16 @@ index 48375b7..51beef2 100644
 +
  		bool use_pressure;
  		int pressure_threshold;
+ 
+@@ -799,6 +832,9 @@ tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time);
+ void
+ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion);
+ 
++void
++tp_gesture_stop_glide(struct tp_dispatch *tp, usec_t time);
++
+ void
+ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time);
  
 diff --git a/src/filter-custom.c b/src/filter-custom.c
 index fa74d8d..b90e482 100644
@@ -764,7 +848,7 @@ index fa74d8d..b90e482 100644
 +}
 diff --git a/src/filter-macos-curve.h b/src/filter-macos-curve.h
 new file mode 100644
-index 0000000..8f155a7
+index 0000000..1222377
 --- /dev/null
 +++ b/src/filter-macos-curve.h
 @@ -0,0 +1,176 @@

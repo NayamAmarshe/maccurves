@@ -1,5 +1,5 @@
 /* Checks that the macOS filter changes pointer motion only. Scrolling and "unaccelerated" motion
- * must come out exactly as in stock libinput's touchpad filter. Build like filter_harness.c. */
+ * must come out exactly as in stock libinput's touchpad filter. Build it inside the libinput source tree, like filter_harness.c (link it with the filter and util sources). */
 #include "config.h"
 #include <math.h>
 #include <stdio.h>

@@ -1,8 +1,8 @@
 /*
  * mac-scroll: a guided recording of two-finger scrolling on a Mac.
  *
- * A window walks you through six short exercises (slow drags, medium scrolls, short flicks,
- * long fast flicks, catching a glide, tiny nudges). The content in the window moves as you
+ * A window walks you through seven short exercises (slow drags, medium scrolls, short flicks,
+ * long fast flicks, catching a glide, tiny nudges, rapid repeated flicks). The content in the window moves as you
  * scroll, so you can see the Mac reacting, and the top shows what to do and the time left.
  * It saves
  *   /tmp/scroll-events.csv   every scroll event the system delivered: delta, phase, momentum phase
@@ -43,12 +43,13 @@ static uint64_t now_ns(void) { return mach_absolute_time() * tb.numer / tb.denom
 
 struct exercise { const char *title, *how; int secs; };
 static struct exercise EX[] = {
-	{ "1 / 6   SLOW DRAGS", "Two fingers, slow and steady, like reading a page. 3-5 seconds each.\nPause with your fingers STILL for a moment, then lift. Up and down.", 25 },
-	{ "2 / 6   MEDIUM SCROLLS", "About 1 second each, at a normal speed. Stop before you lift,\nso nothing keeps gliding. Up and down.", 25 },
-	{ "3 / 6   SHORT FLICKS", "Quick little flicks of two fingers, about 2-3 cm. Let the glide finish\nby itself each time. Mix up and down.", 25 },
-	{ "4 / 6   LONG FAST FLICKS", "Big, fast flicks across the whole pad. Let the glide run all the way out.", 25 },
-	{ "5 / 6   CATCH THE GLIDE", "Flick, then put two fingers back on the pad while it is still gliding\nto stop it. Repeat.", 25 },
-	{ "6 / 6   TINY NUDGES", "Very small, slow two-finger movements, about 5 mm.", 20 },
+	{ "1 / 7   SLOW DRAGS", "Two fingers, slow and steady, like reading a page. 3-5 seconds each.\nPause with your fingers STILL for a moment, then lift. Up and down.", 25 },
+	{ "2 / 7   MEDIUM SCROLLS", "About 1 second each, at a normal speed. Stop before you lift,\nso nothing keeps gliding. Up and down.", 25 },
+	{ "3 / 7   SHORT FLICKS", "Quick little flicks of two fingers, about 2-3 cm. Let the glide finish\nby itself each time. Mix up and down.", 25 },
+	{ "4 / 7   LONG FAST FLICKS", "Big, fast flicks across the whole pad. Let the glide run all the way out.", 25 },
+	{ "5 / 7   CATCH THE GLIDE", "Flick, then put two fingers back on the pad while it is still gliding\nto stop it. Repeat.", 25 },
+	{ "6 / 7   TINY NUDGES", "Very small, slow two-finger movements, about 5 mm.", 20 },
+	{ "7 / 7   RAPID REPEATED FLICKS", "Flick in the SAME direction 5-6 times in a row, as fast as you can, without waiting\nfor the glide to stop. Then wait for it to finish. Repeat, up and down.", 30 },
 };
 #define NEX ((int)(sizeof EX / sizeof EX[0]))
 #define READY 4.0

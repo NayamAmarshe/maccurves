@@ -7,6 +7,8 @@ Settings, limits and how to repeat the measurements. Numbers are in [RESULTS.md]
 | Setting | Effect |
 |---|---|
 | `/etc/libinput/macos-scroll-scale` | Scroll distance multiplier. Default 1. |
+| `LIBINPUT_TOUCHPAD_SCROLL_SCALE` | Same multiplier, from the environment (takes precedence over the file). |
+| `LIBINPUT_TOUCHPAD_SCROLL_HZ` | How many scroll events per second the momentum glide sends. Default 240, which suits any display; you should not need to change it. |
 | `LIBINPUT_TOUCHPAD_SCROLL=stock` | Stock scrolling. |
 | `LIBINPUT_TOUCHPAD_PALM=stock` | Stock palm handling. |
 | `LIBINPUT_TOUCHPAD_ACCEL=adaptive` | Stock pointer curve. |
@@ -40,10 +42,10 @@ plus the Python packages `pyyaml`, `libevdev` and `pyudev`.
 | To do this | Use |
 |---|---|
 | Decode Apple's table | `python3 -I tools/mac_curve.py` |
-| Check the filter maths | `../tools/filter_harness.c`, `../tools/filter_scroll_check.c` |
+| Check the filter maths | `tools/filter_harness.c`, `tools/filter_scroll_check.c` (compile them inside the libinput source tree, against `src/`) |
 | Measure the Mac | `mac/mac-measure.c`, `mac/mac-trace.c`, `mac/mac-scroll.m`, `mac/mac-palm.c` |
-| Pointer mirror test | record on the Mac, `../tools/trace_tools.py convert`, replay with `../tools/ab-replay.sh`, then `trace_tools.py compare` |
-| Scroll mirror test | record with `mac/mac-scroll.m`, `../tools/scroll_tools.py convert`, replay, then `compare` |
+| Pointer mirror test | record on the Mac, `tools/trace_tools.py convert`, replay with `tools/ab-replay.sh`, then `trace_tools.py compare` |
+| Scroll mirror test | record with `mac/mac-scroll.m`, `tools/scroll_tools.py convert`, replay, then `compare` |
 
 ## Credits
 

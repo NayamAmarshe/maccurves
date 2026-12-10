@@ -26,7 +26,7 @@ maccurves works with Linux desktops that use libinput, including:
 
 You don't need a MacBook to use maccurves. Improved palm rejection is currently limited to Apple touchpads.
 
-Your existing touchpad settings, mouse and trackpoint continue to work. There are no additional applications or background services.
+Your existing touchpad settings, mouse and trackpoint continue to work, except that "disable while typing" has no effect on Apple touchpads, where the new palm rules replace it. There are no additional applications or background services.
 
 ## Installation
 
@@ -40,7 +40,7 @@ bash build.sh install
 
 Log out and log back in to apply the changes.
 
-maccurves targets libinput 1.23 and newer. You may need to reinstall it after a system update that includes libinput.
+maccurves needs libinput 1.31 or newer (the version your distribution ships is detected automatically). After a system update that includes libinput, run the same command again.
 
 ## Adjusting the sensitivity
 

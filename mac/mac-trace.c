@@ -9,7 +9,7 @@
  *
  * Build and run on the Mac (needs Xcode command line tools):
  *   clang -O2 -o mac-trace mac-trace.c -framework ApplicationServices -framework CoreFoundation
- *   ./mac-trace [seconds]        (default 45)
+ *   ./mac-trace [seconds]        (default 90)
  *
  * Uses the private MultitouchSupport framework to read finger positions.
  */
