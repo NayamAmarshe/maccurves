@@ -39,7 +39,7 @@ index db3a33e..dd3d310 100644
  		tp->buttons.state |= mask;
  		tp->queued |= TOUCHPAD_EVENT_BUTTON_PRESS;
 diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
-index ae42b51..5e388c6 100644
+index ae42b51..df7d0b0 100644
 --- a/src/evdev-mt-touchpad-gestures.c
 +++ b/src/evdev-mt-touchpad-gestures.c
 @@ -25,6 +25,9 @@
@@ -351,7 +351,36 @@ index ae42b51..5e388c6 100644
  		tp_gesture_stop_twofinger_scroll(tp, time);
  		libinput_timer_cancel(&tp->gesture.hold_timer);
  		tp->gesture.state = GESTURE_STATE_NONE;
-@@ -1732,6 +2017,8 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+@@ -1362,6 +1647,13 @@ tp_gesture_3fg_drag_or_swipe_timeout(usec_t now, void *data)
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT, now);
+ }
+ 
++/* Use the same scroll region as evdev-mt-touchpad-thumb.c. */
++static bool
++tp_macos_scroll_close(struct phys_coords mm)
++{
++	return mm.x < 35.0 && mm.y < 25.0;
++}
++
+ static void
+ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1480,6 +1772,14 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 		 * more thumb motion on >2 finger gestures during detection.
+ 		 */
+ 		if (tp->thumb.detect_thumbs && thumb_mm < min_move) {
++			/* Defer thumb suppression while the two contacts are close. */
++			if (tp->macos_scroll.enabled &&
++			    tp->gesture.finger_count == 2 &&
++			    tp->scroll.method == LIBINPUT_CONFIG_SCROLL_2FG &&
++			    tp_macos_scroll_close(distance_mm)) {
++				tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
++				return;
++			}
+ 			tp_thumb_suppress(tp, thumb);
+ 			tp_gesture_cancel(tp, time);
+ 			return;
+@@ -1732,6 +2032,8 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
  		return;
  
  	tp_gesture_apply_scroll_constraints(tp, &raw, &delta, time);
@@ -360,7 +389,54 @@ index ae42b51..5e388c6 100644
  	evdev_post_scroll(tp->device,
  			  time,
  			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
-@@ -2042,6 +2329,10 @@ tp_gesture_thumb_moved(struct tp_dispatch *tp)
+@@ -2020,6 +2322,46 @@ tp_gesture_handle_state(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+ 	}
+ }
+ 
++/* Revisit a possible resting thumb during a two-finger scroll. Use
++ * displacement since gesture start so a pause mid-scroll does not count. */
++static bool
++tp_gesture_macos_split_resting_thumb(struct tp_dispatch *tp, usec_t time)
++{
++	struct tp_touch *first = tp->gesture.touches[0];
++	struct tp_touch *second = tp->gesture.touches[1];
++	struct tp_touch *thumb, *finger;
++	struct device_coords delta;
++	struct phys_coords moved;
++
++	if (!tp->macos_scroll.enabled || !tp->thumb.detect_thumbs ||
++	    tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG ||
++	    tp->gesture.finger_count != 2 || !first || !second)
++		return false;
++
++	if (tp->gesture.state != GESTURE_STATE_SCROLL_START &&
++	    tp->gesture.state != GESTURE_STATE_SCROLL)
++		return false;
++
++	delta.x = abs(first->point.x - second->point.x);
++	delta.y = abs(first->point.y - second->point.y);
++	if (tp_macos_scroll_close(evdev_device_unit_delta_to_mm(tp->device, &delta)))
++		return false;
++
++	/* Match the lower contact and movement thresholds used at detection. */
++	thumb = first->point.y > second->point.y ? first : second;
++	finger = thumb == first ? second : first;
++	moved = tp_gesture_mm_moved(tp, thumb);
++	if (hypot(moved.x, moved.y) >= PINCH_DISAMBIGUATION_MOVE_THRESHOLD)
++		return false;
++	moved = tp_gesture_mm_moved(tp, finger);
++	if (hypot(moved.x, moved.y) < 4.0)
++		return false;
++
++	tp_thumb_suppress(tp, thumb);
++	tp_gesture_cancel(tp, time);
++	return true;
++}
++
+ static bool
+ tp_gesture_thumb_moved(struct tp_dispatch *tp)
+ {
+@@ -2042,6 +2384,10 @@ tp_gesture_thumb_moved(struct tp_dispatch *tp)
  void
  tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
  {
@@ -371,7 +447,17 @@ index ae42b51..5e388c6 100644
  	if (tp->gesture.finger_count == 0)
  		return;
  
-@@ -2074,6 +2365,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+@@ -2065,6 +2411,9 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+ 	if (tp->gesture.finger_count_pending)
+ 		return;
+ 
++	if (!ignore_motion && tp_gesture_macos_split_resting_thumb(tp, time))
++		return;
++
+ 	/* When pinching, the thumb tends to move slower than the finger,
+ 	 * so we may suppress it too early. Give it some time to move.
+ 	 */
+@@ -2074,6 +2423,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
  	    tp_gesture_thumb_moved(tp))
  		tp_thumb_reset(tp);
  
@@ -384,7 +470,7 @@ index ae42b51..5e388c6 100644
  	if (tp->gesture.finger_count <= 4)
  		tp_gesture_handle_state(tp, time, ignore_motion);
  }
-@@ -2084,6 +2381,10 @@ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
+@@ -2084,6 +2439,10 @@ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
  
@@ -395,7 +481,7 @@ index ae42b51..5e388c6 100644
  	evdev_stop_scroll(tp->device, time, LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
  }
  
-@@ -2474,6 +2775,7 @@ tp_init_gesture(struct tp_dispatch *tp)
+@@ -2474,6 +2833,7 @@ tp_init_gesture(struct tp_dispatch *tp)
  		 sizeof(timer_name),
  		 "%s drag_or_swipe",
  		 evdev_device_get_sysname(tp->device));
@@ -403,7 +489,7 @@ index ae42b51..5e388c6 100644
  	libinput_timer_init(&tp->gesture.drag_3fg_or_swipe_timer,
  			    tp_libinput_context(tp),
  			    timer_name,
-@@ -2488,4 +2790,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
+@@ -2488,4 +2848,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
  	libinput_timer_cancel(&tp->gesture.hold_timer);
  	libinput_timer_cancel(&tp->gesture.drag_3fg_timer);
  	libinput_timer_cancel(&tp->gesture.drag_3fg_or_swipe_timer);

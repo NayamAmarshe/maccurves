@@ -14,6 +14,49 @@ Settings, limits and how to repeat the measurements. Numbers are in [RESULTS.md]
 | `LIBINPUT_TOUCHPAD_ACCEL=adaptive` | Stock pointer curve. |
 | `LIBINPUT_PALM_FIRM`, `LIBINPUT_PALM_EDGE`, `LIBINPUT_PALM_MAJOR` | Pressure needed for a touch to move the cursor (default 15; 40 for touches starting in the front 7% edge strip), and the contact size that counts as a palm. |
 
+## Light touches on Apple trackpads
+
+If a light swipe only moves the pointer after you press harder, try exporting
+`LIBINPUT_PALM_FIRM=5` in the compositor's startup environment. Log out and back in.
+Test the middle of the pad, then type with your palms resting on it. Lowering the
+threshold can let accidental touches through. Leave `LIBINPUT_PALM_EDGE` at 40 while
+testing. Unset `LIBINPUT_PALM_FIRM` and start a new session to restore the default of 15.
+
+libinput can also filter small contacts before maccurves checks pressure. Check
+`libinput quirks list /dev/input/eventN` for the trackpad's `AttrTouchSizeRange`.
+On one 16-inch M1 Pro MacBook Pro, light swipes felt more responsive with the above
+pressure setting and the following section in `/etc/libinput/local-overrides.quirks`.
+Both settings changed, so the contribution of each is unknown. Try pressure alone first.
+
+```ini
+[Apple SPI Trackpad light contact]
+MatchUdevType=touchpad
+MatchName=Apple SPI Trackpad
+MatchBus=spi
+MatchVendor=0x05AC
+MatchProduct=0x0343
+AttrTouchSizeRange=110:90
+```
+
+This example is specific to the listed device. Keep any existing sections, including
+the keyd rule. Run `libinput quirks validate` and repeat `libinput quirks list` to check
+the match before logging out. Remove just this section and log back in to undo it.
+
+## Scrolling with one finger resting
+
+With two-finger scrolling enabled, place two fingertips side by side, about 15 mm apart.
+Keep one still and slide the other up 5–10 mm. The page should scroll and the pointer
+should stay put. Keep sliding up until the vertical gap reaches 25 mm. If the lower
+finger has moved less than 1.5 mm and the other has moved at least 4 mm, further
+motion should move the pointer. The same handoff applies at a horizontal gap of 35 mm.
+
+To check for accidental handoffs, move both fingers together first, then pause one and
+continue with the other. Once both have moved at least 1.5 mm from their starting
+points, the resting-thumb check should leave the scroll alone. Set
+`LIBINPUT_TOUCHPAD_SCROLL=stock` before starting the compositor to compare with libinput.
+
+## Scroll scaling
+
 Apps read libinput's scroll pixels differently. On KDE Wayland at 1.7x scaling, Chromium and
 Electron apps (Chrome, VS Code) turn each pixel into about 12 page pixels, and
 Firefox into about 4. Safari on a Mac uses 1. If flicks fly too far, set the scale file to match
